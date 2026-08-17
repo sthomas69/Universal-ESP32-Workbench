@@ -24,6 +24,18 @@ import debug_controller
 import gpiod
 import wifi_controller
 try:
+    # NOTE (2026-08-17): a subprocess-isolated version of this (see
+    # ble_supervisor.py / ble_worker.py in this same directory, not
+    # currently wired in) was attempted so a wedged Bluetooth state would
+    # never need to restart the whole portal process. Testing showed even
+    # a brand-new, never-used worker process can still hit the same
+    # eventual hang, which points at something deeper than per-process
+    # state (quite possibly the Pi's onboard BCM4345C5 UART Bluetooth
+    # chip/driver itself under repeated churn, not yet confirmed). Reverted
+    # to the simpler, PROVEN self-heal below (whole-process restart via
+    # ble_controller.py's own InProgress detection) until that's
+    # actually solved -- shipping the fancier but not-yet-reliable version
+    # would be worse than this honest, working, coarser-grained one.
     import ble_controller
 except ImportError:
     ble_controller = None
