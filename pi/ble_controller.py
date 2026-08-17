@@ -51,6 +51,31 @@ def _run_async(coro):
     return future.result(timeout=30)
 
 
+def _reset_loop():
+    """Tear down the BLE event loop thread so the next call gets a fresh one.
+
+    Root cause this works around: after a disconnect(), BlueZ removes and
+    later recreates the D-Bus Device1 object for a non-paired address.
+    bleak's BlueZ/dbus-fast backend appears to cache D-Bus object state
+    tied to the *event loop* it was created on, and that cache goes stale
+    once the underlying Device1 object churns -- the next connect() then
+    fails with org.bluez.Error.InProgress. Confirmed (2026-08-17) this is
+    NOT a BlueZ/adapter-level problem (power-cycling the adapter alone,
+    with the portal process left untouched, does not clear it) and NOT a
+    timing issue (waiting up to ~18s of retries does not clear it either)
+    -- only a fresh D-Bus connection does, and restarting the whole portal
+    process was the only thing that reliably produced one. Recreating just
+    the BLE event loop thread gets the same fresh-D-Bus-connection effect
+    without bouncing the serial/JTAG/AP functionality the rest of the
+    portal process also serves.
+    """
+    global _loop, _loop_thread
+    if _loop is not None and _loop.is_running():
+        _loop.call_soon_threadsafe(_loop.stop)
+    _loop = None
+    _loop_thread = None
+
+
 def _on_disconnect(client):
     """Callback when BLE device disconnects unexpectedly."""
     global _client, _address, _name, _state
@@ -143,6 +168,34 @@ def connect(address: str) -> dict:
             "services": services,
         }
     except Exception as e:
+        err_text = str(e)
+        if "InProgress" in err_text or "already in progress" in err_text:
+            # Known unresolved bleak/BlueZ-backend issue: after a
+            # disconnect(), BlueZ removes and later recreates the D-Bus
+            # Device1 object for a non-paired address, and something in
+            # this long-lived process's bleak/dbus-fast state (NOT the
+            # BlueZ adapter/daemon -- power-cycling the adapter alone does
+            # not clear it; NOT plain asyncio-loop staleness -- tearing
+            # down and recreating just the event loop does not clear it
+            # either) goes stale as a result. The only thing found to
+            # reliably clear it is a fresh process. Rather than require a
+            # human to notice and manually `systemctl restart
+            # rfc2217-portal`, self-heal: exit non-zero so systemd
+            # (Restart=on-failure) relaunches a clean process automatically.
+            # This request still fails -- there is no way to complete it in
+            # a process that is about to exit -- but the caller's *next*
+            # attempt, a couple of seconds later, hits a fresh process and
+            # succeeds without anyone needing to SSH in. This does mean
+            # other slots' serial proxies bounce too; a fix that isolates
+            # BLE into its own subprocess would avoid that blast radius but
+            # is a larger change than this immediate self-heal.
+            print("ble_controller.connect(): wedged BlueZ state detected "
+                  "(InProgress) -- exiting for systemd to restart the "
+                  "portal process (Restart=on-failure) and self-heal.")
+            import threading as _threading
+            import os as _os
+            _threading.Timer(0.2, lambda: _os._exit(1)).start()
+            return {"ok": False, "error": "BLE subsystem wedged -- self-healing, retry in a few seconds"}
         return {"ok": False, "error": f"connect failed: {e}"}
 
 
@@ -158,18 +211,32 @@ def disconnect() -> dict:
 
     try:
         async def _disconnect():
-            if client.is_connected:
-                await client.disconnect()
+            # Always tell BlueZ to disconnect, even if bleak's cached
+            # is_connected flag reads False -- that flag can be stale/wrong
+            # while the BlueZ daemon still holds a live connection to the
+            # device underneath. Skipping the real Disconnect() call in
+            # that case leaves BlueZ's Device1 object connected with
+            # nothing ever telling it to close, so the *next* connect()
+            # collides with it and fails with org.bluez.Error.InProgress --
+            # reproducible with a single connect() -> disconnect() ->
+            # connect() cycle, no rapid churn needed. bleak's disconnect()
+            # is documented as safe/idempotent to call even when the client
+            # already believes it is disconnected.
+            await client.disconnect()
 
         _run_async(_disconnect())
-    except Exception:
-        pass
+    except Exception as e:
+        # Previously silently swallowed -- surface it so a failed/wedged
+        # BlueZ disconnect is visible instead of masquerading as success.
+        print(f"ble_controller.disconnect(): disconnect() raised: {e!r}")
 
     with _lock:
         _client = None
         _address = None
         _name = None
         _state = "idle"
+
+    _reset_loop()
 
     return {"ok": True}
 
